@@ -3,10 +3,11 @@ import json
 import logging
 import os
 import secrets
+import subprocess
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from flask import Flask, Response, jsonify, make_response, request
 from werkzeug.security import check_password_hash
@@ -28,6 +29,7 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def allow(self, key: str, tokens: float = 1.0) -> bool:
+        """Consume tokens for a rate-limit key and return whether allowed."""
         now = time.monotonic()
         with self._lock:
             last, level = self._buckets.get(key, (now, self.capacity))
@@ -57,7 +59,7 @@ def configure_logging() -> logging.Logger:
 
 def b64_decode(data: str) -> bytes:
     """Decode base64 with missing padding tolerated."""
-    padding = '=' * (-len(data) % 4)
+    padding = "=" * (-len(data) % 4)
     return base64.b64decode(data + padding)
 
 
@@ -106,7 +108,7 @@ def parse_basic_auth(header: str) -> Optional[Tuple[str, str]]:
             return None
         user, pwd = decoded.split(":", 1)
         return user, pwd
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -186,7 +188,7 @@ def is_within_base(base: str, target: str) -> bool:
         target_real = normalize_path(target)
         common = os.path.commonpath([base_real, target_real])
         return common == base_real
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
@@ -199,7 +201,7 @@ def safe_stat(path: str) -> Optional[os.stat_result]:
     """Return lstat result or None on error."""
     try:
         return os.lstat(path)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -237,7 +239,156 @@ def compute_entry_size(path: str) -> Tuple[int, int, int, int, bool]:
     return size, allocated, files, dirs, inaccessible
 
 
+def inspect_delete_target(real_base: str, raw_path: str, max_children: int = 300) -> Dict[str, Any]:
+    """Collect exact metadata and nested entries for a deletion candidate."""
+    target = normalize_path(str(raw_path))
+    name = os.path.basename(target.rstrip(os.sep)) or target
+    if not is_within_base(real_base, target):
+        return {
+            "rawPath": raw_path,
+            "path": target,
+            "name": name,
+            "ok": False,
+            "error": "Path is outside the current base directory",
+            "isDir": False,
+            "isSymlink": False,
+            "sizeBytes": 0,
+            "allocatedBytes": 0,
+            "numFiles": 0,
+            "numDirs": 0,
+            "inaccessible": False,
+            "children": [],
+            "totalChildEntries": 0,
+            "truncatedCount": 0,
+        }
+    if target == real_base:
+        return {
+            "rawPath": raw_path,
+            "path": target,
+            "name": name,
+            "ok": False,
+            "error": "Refusing to delete the base directory itself",
+            "isDir": True,
+            "isSymlink": False,
+            "sizeBytes": 0,
+            "allocatedBytes": 0,
+            "numFiles": 0,
+            "numDirs": 0,
+            "inaccessible": False,
+            "children": [],
+            "totalChildEntries": 0,
+            "truncatedCount": 0,
+        }
+    st = safe_stat(target)
+    if st is None:
+        return {
+            "rawPath": raw_path,
+            "path": target,
+            "name": name,
+            "ok": False,
+            "error": "Path no longer exists or cannot be accessed",
+            "isDir": False,
+            "isSymlink": False,
+            "sizeBytes": 0,
+            "allocatedBytes": 0,
+            "numFiles": 0,
+            "numDirs": 0,
+            "inaccessible": True,
+            "children": [],
+            "totalChildEntries": 0,
+            "truncatedCount": 0,
+        }
+
+    is_symlink = os.path.islink(target)
+    is_dir = os.path.isdir(target) and not is_symlink
+    if not is_dir:
+        size = int(getattr(st, "st_size", 0))
+        allocated = int(getattr(st, "st_blocks", 0) * 512)
+        return {
+            "rawPath": raw_path,
+            "path": target,
+            "name": name,
+            "ok": True,
+            "error": None,
+            "isDir": False,
+            "isSymlink": is_symlink,
+            "sizeBytes": size,
+            "allocatedBytes": allocated,
+            "numFiles": 1,
+            "numDirs": 0,
+            "inaccessible": False,
+            "children": [],
+            "totalChildEntries": 0,
+            "truncatedCount": 0,
+        }
+
+    total_size = 0
+    total_allocated = 0
+    num_files = 0
+    num_dirs = 0
+    inaccessible = False
+    children: List[Dict[str, Any]] = []
+    total_child_entries = 0
+    stack: List[str] = [target]
+
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(list(it), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        except Exception:
+            inaccessible = True
+            continue
+        for entry in reversed(entries):
+            child_path = entry.path
+            child_st = safe_stat(child_path)
+            child_is_link = os.path.islink(child_path)
+            child_is_dir = entry.is_dir(follow_symlinks=False) and not child_is_link
+            child_size = int(getattr(child_st, "st_size", 0)) if child_st is not None else 0
+            child_alloc = int(getattr(child_st, "st_blocks", 0) * 512) if child_st is not None else 0
+            rel_path = os.path.relpath(child_path, target)
+            total_child_entries += 1
+            if child_is_dir:
+                num_dirs += 1
+                stack.append(child_path)
+            else:
+                num_files += 1
+                total_size += child_size
+                total_allocated += child_alloc
+            if len(children) < max_children:
+                children.append(
+                    {
+                        "relPath": rel_path,
+                        "path": child_path,
+                        "isDir": child_is_dir,
+                        "isSymlink": child_is_link,
+                        "sizeBytes": child_size,
+                    }
+                )
+
+    children.sort(key=lambda c: (c["relPath"].lower(),))
+    truncated_count = max(0, total_child_entries - len(children))
+    return {
+        "rawPath": raw_path,
+        "path": target,
+        "name": name,
+        "ok": True,
+        "error": None,
+        "isDir": True,
+        "isSymlink": False,
+        "sizeBytes": total_size,
+        "allocatedBytes": total_allocated,
+        "numFiles": num_files,
+        "numDirs": num_dirs,
+        "inaccessible": inaccessible,
+        "children": children,
+        "totalChildEntries": total_child_entries,
+        "truncatedCount": truncated_count,
+    }
+
+
 def list_immediate_children(base_path: str) -> List[Dict[str, Any]]:
+    """Scan immediate children of base_path and return recursive size metadata."""
     items: List[Dict[str, Any]] = []
     try:
         with os.scandir(base_path) as it:
@@ -303,7 +454,237 @@ def sort_items(items: List[Dict[str, Any]], key: str, order: str) -> List[Dict[s
         return sorted(items, key=lambda x: (x.get("allocatedBytes", 0), x.get("name", "")), reverse=reverse)
     if key == "mtime":
         return sorted(items, key=lambda x: (x.get("modified", 0.0), x.get("name", "")), reverse=reverse)
+    if key == "files":
+        return sorted(items, key=lambda x: (x.get("numFiles", 0), x.get("name", "")), reverse=reverse)
+    if key == "folders":
+        return sorted(items, key=lambda x: (x.get("numDirs", 0), x.get("name", "")), reverse=reverse)
     return sorted(items, key=lambda x: x.get("name", "").lower(), reverse=reverse)
+
+
+def render_lite_html(nonce: str, csrf: str, default_path: str) -> str:
+    """Build the minimal emergency lite HTML page."""
+    html = """<!doctype html>
+<html class="dark theme-dark" lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>TreeSize Web (Lite)</title>
+    <style nonce="%%NONCE%%">body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#090d16;color:#f1f5f9}header{display:flex;align-items:center;gap:12px;padding:12px 16px;background:#0f172a;border-bottom:1px solid #1e293b;position:sticky;top:0;z-index:1}input[type=text]{width:520px;max-width:70vw;padding:8px 10px;border:1px solid #334155;border-radius:6px;background:#0b1220;color:#f1f5f9}button{padding:8px 12px;border:1px solid #3b82f6;background:#3b82f6;color:#fff;border-radius:6px;cursor:pointer}button.danger{background:#dc2626;border-color:#dc2626}button:disabled{opacity:.5;cursor:not-allowed}main{padding:12px 16px}table{width:100%;border-collapse:collapse;background:#0f172a;color:#f1f5f9}th,td{padding:8px 10px;border-bottom:1px solid #1e293b;text-align:left;font-size:14px}th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}th.sortable{cursor:pointer;user-select:none}.muted{color:#94a3b8;font-size:12px}#errorBanner{display:none;background:#7f1d1d;color:#fecaca;padding:8px 12px;border-bottom:1px solid #ef4444}</style>
+  </head>
+  <body>
+    <div id="errorBanner"></div>
+    <header>
+      <label for="base">Base path</label>
+      <input id="base" type="text" placeholder="/" value="%%DEFAULT_PATH%%"/>
+      <button id="scanBtn">Scan</button>
+      <span id="status" class="muted"></span>
+    </header>
+    <main>
+      <table id="results">
+        <thead>
+          <tr>
+            <th></th>
+            <th class="sortable" data-key="name">Name</th>
+            <th>Type</th>
+            <th class="sortable num" data-key="size">Size</th>
+            <th class="sortable num" data-key="allocated">Allocated</th>
+            <th class="num">Files</th>
+            <th class="num">Folders</th>
+            <th class="num">% of parent</th>
+            <th class="sortable num" data-key="mtime">Modified</th>
+            <th class="num">Actions</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </main>
+    <script nonce="%%NONCE%%">const csrf=%%CSRF%%;document.cookie=`ts_csrf=${csrf}; Path=/; SameSite=Strict`;let sortKey='size';let sortOrder='desc';const baseEl=document.getElementById('base');const scanBtn=document.getElementById('scanBtn');const tbody=document.querySelector('#results tbody');const statusEl=document.getElementById('status');const errorBanner=document.getElementById('errorBanner');function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function setError(m){if(!m){errorBanner.style.display='none';errorBanner.textContent='';return}errorBanner.textContent=m;errorBanner.style.display='block'}document.querySelectorAll('th.sortable').forEach(th=>{th.addEventListener('click',()=>{const key=th.dataset.key;if(sortKey===key){sortOrder=sortOrder==='asc'?'desc':'asc'}else{sortKey=key;sortOrder='desc'}scan()})});scanBtn.addEventListener('click',scan);async function scan(){const basePath=baseEl.value.trim();if(!basePath){setError('Enter a base path.');return}scanBtn.disabled=true;statusEl.textContent='Scanning…';tbody.innerHTML='';setError('');try{const res=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({basePath,sort:sortKey,order:sortOrder})});if(!res.ok){const t=await res.text();throw new Error(t)}const data=await res.json();render(data);statusEl.textContent=`${data.length} items`}catch(e){statusEl.textContent='Error';setError(String(e))}finally{scanBtn.disabled=false}}function render(rows){tbody.innerHTML=rows.map(r=>`<tr><td><input type="checkbox" data-path="${esc(r.path)}"></td><td>${esc(r.name)}</td><td>${r.isDir?'Folder':'File'}</td><td class="num">${formatBytes(r.sizeBytes)}</td><td class="num">${formatBytes(r.allocatedBytes)}</td><td class="num">${r.numFiles}</td><td class="num">${r.numDirs}</td><td class="num">${Number(r.percentOfParent||0).toFixed(1)}%</td><td class="num">${esc(r.modifiedIso)}</td><td class="num"><button class="danger" data-action="delete" data-path="${esc(r.path)}">Delete</button></td></tr>`).join('');tbody.querySelectorAll('button[data-action=delete]').forEach(btn=>btn.addEventListener('click',()=>del([btn.dataset.path])))}function formatBytes(n){const u=['B','KB','MB','GB','TB','PB'];let i=0;let v=n;while(v>=1024&&i<u.length-1){v/=1024;i++}return`${v.toFixed(1)} ${u[i]}`}async function del(paths){const basePath=baseEl.value.trim();if(!basePath){setError('Enter base path first');return}const listing=paths.map(p=>`- ${p}`).join('\n');if(!confirm(`Permanently delete ${paths.length} item(s)?\n\n${listing}`))return;try{const res=await fetch('/api/delete',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({basePath,paths})});if(!res.ok){const t=await res.text();throw new Error(t)}await scan()}catch(e){setError(String(e))}}scan();</script>
+  </body>
+</html>"""
+    return (
+        html.replace("%%NONCE%%", nonce)
+        .replace("%%CSRF%%", json.dumps(csrf))
+        .replace("%%DEFAULT_PATH%%", default_path)
+    )
+
+
+def render_main_html(debug_ui: bool, default_path: str) -> str:
+    """Build the primary TreeSize Web HTML document."""
+    debug_meta = '<meta name="debug-ui" content="1">' if debug_ui else ""
+    html = """<!doctype html>
+<html class="dark theme-dark" lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>TreeSize Web</title>
+    %%DEBUG_META%%
+    <link rel="stylesheet" href="/static/app.css">
+  </head>
+  <body>
+    <div id="errorBanner" class="banner banner-error hidden" role="alert"></div>
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+    <header class="app-header glass">
+      <div class="header-inner">
+        <div class="header-top">
+          <div class="brand">
+            <span class="brand-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+                <line x1="12" y1="22.08" x2="12" y2="12"/>
+              </svg>
+            </span>
+            <span class="brand-title">TreeSize Web</span>
+          </div>
+          <nav id="breadcrumb" class="breadcrumb" aria-label="Breadcrumb"></nav>
+          <div class="header-utilities">
+            <select id="themeSelect" class="theme-select" title="Theme" aria-label="Theme">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="path-row">
+          <button id="goUpBtn" type="button" class="btn btn-secondary" title="Up one folder">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="19" x2="12" y2="5"/>
+              <polyline points="5 12 12 5 19 12"/>
+            </svg>
+            <span>Up</span>
+          </button>
+          <div id="pathInputWrap" class="input-wrap">
+            <input id="base" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/scan" value="%%DEFAULT_PATH%%" aria-label="Base directory path"/>
+            <div id="suggestions" class="suggestions hidden" role="listbox" aria-label="Path suggestions"></div>
+          </div>
+          <button id="scanBtn" type="button" class="btn btn-primary">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"/>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+            </svg>
+            <span>Scan</span>
+          </button>
+          <div class="status-group">
+            <span id="status" class="status-pill">Ready</span>
+            <span id="totalSummary" class="status-pill status-pill-muted hidden"></span>
+          </div>
+        </div>
+
+        <div class="controls-row">
+          <div class="controls-left">
+            <div class="filter-wrap">
+              <svg class="filter-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input id="filterByName" type="text" autocomplete="off" placeholder="Filter items by name…" aria-label="Filter items by name"/>
+              <button id="clearFilterBtn" type="button" class="icon-clear-btn hidden" title="Clear filter" aria-label="Clear filter">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18"/>
+                  <line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="controls-right">
+            <span id="selectionSummary" class="selection-summary hidden"></span>
+            <button id="selectFilteredBtn" type="button" class="btn btn-secondary btn-sm">Select visible</button>
+            <button id="deselectAllBtn" type="button" class="btn btn-secondary btn-sm" disabled>Deselect</button>
+            <button id="deleteSelectedBtn" type="button" class="btn btn-danger btn-sm" disabled>Delete selected</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-main">
+      <div class="table-card">
+        <div class="table-scroll">
+          <table id="results">
+            <thead>
+              <tr>
+                <th class="col-check">
+                  <input type="checkbox" id="selectAllCheckbox" aria-label="Select all visible items"/>
+                </th>
+                <th class="sortable col-name" data-key="name">
+                  <span class="th-inner"><span>Name</span><span class="sort-indicator" aria-hidden="true"></span></span>
+                </th>
+                <th class="col-type">Type</th>
+                <th class="sortable col-num" data-key="size">
+                  <span class="th-inner th-inner-right"><span>Size</span><span class="sort-indicator" aria-hidden="true"></span></span>
+                </th>
+                <th class="sortable col-num" data-key="allocated">
+                  <span class="th-inner th-inner-right"><span>Allocated</span><span class="sort-indicator" aria-hidden="true"></span></span>
+                </th>
+                <th class="sortable col-num" data-key="files">
+                  <span class="th-inner th-inner-right"><span>Files</span><span class="sort-indicator" aria-hidden="true"></span></span>
+                </th>
+                <th class="sortable col-num" data-key="folders">
+                  <span class="th-inner th-inner-right"><span>Folders</span><span class="sort-indicator" aria-hidden="true"></span></span>
+                </th>
+                <th class="col-percent">% of parent</th>
+                <th class="sortable col-date" data-key="mtime">
+                  <span class="th-inner th-inner-right"><span>Modified</span><span class="sort-indicator" aria-hidden="true"></span></span>
+                </th>
+                <th class="col-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div id="emptyState" class="empty-state hidden"></div>
+      </div>
+      <section id="debugPanel" class="debug-panel hidden"></section>
+    </main>
+
+    <div id="deleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div class="modal-title-wrap">
+            <span class="modal-danger-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                <line x1="12" y1="9" x2="12" y2="13"/>
+                <line x1="12" y1="17" x2="12.01" y2="17"/>
+              </svg>
+            </span>
+            <div>
+              <h2 id="deleteModalTitle" class="modal-title">Confirm Permanent Deletion</h2>
+              <p class="modal-subtitle">Review the exact files and folders below. Deleted items cannot be recovered.</p>
+            </div>
+          </div>
+          <button id="deleteModalCloseBtn" type="button" class="modal-close-btn" aria-label="Close dialog">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="modal-body">
+          <div id="deleteModalLoading" class="modal-loading hidden">
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Inspecting exact files and folder contents…</span>
+          </div>
+          <div id="deleteModalError" class="modal-error hidden"></div>
+          <div id="deleteSummaryGrid" class="delete-summary-grid hidden"></div>
+          <div id="deleteListWrap" class="delete-list-wrap hidden"></div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="cancelDeleteBtn" type="button" class="btn btn-secondary">Cancel</button>
+          <button id="confirmDeleteBtn" type="button" class="btn btn-danger" disabled>Delete Permanently</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>"""
+    return html.replace("%%DEBUG_META%%", debug_meta).replace("%%DEFAULT_PATH%%", default_path)
 
 
 def create_app() -> Flask:
@@ -316,6 +697,7 @@ def create_app() -> Flask:
 
     @app.after_request
     def set_security_headers(resp: Response) -> Response:
+        """Apply defensive HTTP security headers to all responses."""
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -325,58 +707,18 @@ def create_app() -> Flask:
             resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         return resp
 
-    @app.route("/", methods=["GET"]) 
+    @app.route("/", methods=["GET"])
     def index() -> Response:
+        """Serve the main or emergency lite TreeSize Web UI."""
         unauth = require_auth(app_logger)
         if unauth is not None:
             return unauth
         lite = request.args.get("lite", "") == "1"
         nonce = secrets.token_urlsafe(16)
         csrf = generate_csrf_token()
+        default_path = os.environ.get("TREESIZE_DEFAULT_PATH", "/")
         if lite:
-            html = """
-<!doctype html>
-<html class=\"dark theme-dark\" lang=\"en\">
-  <head>
-    <meta charset=\"utf-8\">
-    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-    <meta name=\"color-scheme\" content=\"dark light\">
-    <title>TreeSize Web</title>
-    <style nonce=\"%%NONCE%%\">body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,'Helvetica Neue',Arial,'Noto Sans','Liberation Sans',sans-serif;margin:0;background:#0b1220;color:#e5e7eb}header{display:flex;align-items:center;gap:12px;padding:12px 16px;background:#111827;border-bottom:1px solid #1f2937;position:sticky;top:0;z-index:1}input[type=text]{width:520px;max-width:70vw;padding:8px 10px;border:1px solid #334155;border-radius:6px;background:rgba(255,255,255,0.06);color:#e5e7eb}button{padding:8px 12px;border:1px solid #0ea5e9;background:#0ea5e9;color:#fff;border-radius:6px;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}main{padding:12px 16px}table{width:100%;border-collapse:collapse;background:#0f172a;color:#e5e7eb}th,td{padding:8px 10px;border-bottom:1px solid #1f2937;text-align:left;font-size:14px}th.sortable{cursor:pointer;user-select:none}.bar{height:10px;background:#1f2937;border-radius:4px;position:relative}.bar>span{position:absolute;left:0;top:0;bottom:0;background:#10b981;border-radius:4px}.muted{color:#94a3b8;font-size:12px}#errorBanner{display:none;background:#fee2e2;color:#991b1b;padding:8px 12px;border-bottom:1px solid #fecaca}</style>
-  </head>
-  <body>
-    <div id=\"errorBanner\"></div>
-    <header>
-      <label for=\"base\">Base path</label>
-      <input id=\"base\" type=\"text\" placeholder=\"/home/debber\" value=\"%%DEFAULT_PATH%%\"/>
-      <button id=\"scanBtn\">Scan</button>
-      <span id=\"status\" class=\"muted\"></span>
-    </header>
-    <main>
-      <table id=\"results\">
-        <thead>
-          <tr>
-            <th></th>
-            <th class=\"sortable\" data-key=\"name\">Name</th>
-            <th>Type</th>
-            <th class=\"sortable\" data-key=\"size\">Size</th>
-            <th class=\"sortable\" data-key=\"allocated\">Allocated</th>
-            <th>Files</th>
-            <th>Folders</th>
-            <th>% of parent</th>
-            <th class=\"sortable\" data-key=\"mtime\">Modified</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
-    </main>
-    <script nonce=\"%%NONCE%%\">const csrf=%%CSRF%%;document.cookie=`ts_csrf=${csrf}; Path=/; SameSite=Strict`;let sortKey='size';let sortOrder='desc';const baseEl=document.getElementById('base');const scanBtn=document.getElementById('scanBtn');const tbody=document.querySelector('#results tbody');const statusEl=document.getElementById('status');const errorBanner=document.getElementById('errorBanner');function setError(m){if(!m){errorBanner.style.display='none';errorBanner.textContent='';return}errorBanner.textContent=m;errorBanner.style.display='block'}document.querySelectorAll('th.sortable').forEach(th=>{th.addEventListener('click',()=>{const key=th.dataset.key;if(sortKey===key){sortOrder=sortOrder==='asc'?'desc':'asc'}else{sortKey=key;sortOrder='desc'}scan()})});scanBtn.addEventListener('click',scan);async function scan(){const basePath=baseEl.value.trim();if(!basePath){setError('Enter a base path.');return}scanBtn.disabled=true;statusEl.textContent='Scanning…';tbody.innerHTML='';setError('');try{const res=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({basePath,sort:sortKey,order:sortOrder})});if(!res.ok){const t=await res.text();throw new Error(t)}const data=await res.json();render(data);statusEl.textContent=`${data.length} items`}catch(e){statusEl.textContent='Error';setError(String(e))}finally{scanBtn.disabled=false}}function render(rows){const max=Math.max(1,...rows.map(r=>r.sizeBytes));tbody.innerHTML=rows.map(r=>`<tr><td><input type="checkbox" data-path="${r.path}"></td><td>${r.name}</td><td>${r.isDir?'Folder':'File'}</td><td>${formatBytes(r.sizeBytes)}</td><td>${formatBytes(r.allocatedBytes)}</td><td>${r.numFiles}</td><td>${r.numDirs}</td><td><div class="bar"><span style="width:${(r.sizeBytes/max*100).toFixed(2)}%"></span></div></td><td>${r.modifiedIso}</td><td><button data-action="delete" data-path="${r.path}">Delete</button></td></tr>`).join('');tbody.querySelectorAll('button[data-action=delete]').forEach(btn=>btn.addEventListener('click',()=>del([btn.dataset.path])))}function formatBytes(n){const u=['B','KB','MB','GB','TB','PB'];let i=0;let v=n;while(v>=1024&&i<u.length-1){v/=1024;i++}return`${v.toFixed(1)} ${u[i]}`}async function del(paths){const basePath=baseEl.value.trim();if(!basePath){setError('Enter base path first');return}if(!confirm(`Delete ${paths.length} item(s)?`))return;try{const res=await fetch('/api/delete',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({basePath,paths})});if(!res.ok){const t=await res.text();throw new Error(t)}await scan()}catch(e){setError(String(e))}}</script>
-  </body>
-</html>
-"""
-            default_path = os.environ.get("TREESIZE_DEFAULT_PATH", "/")
-            html = html.replace("%%NONCE%%", nonce).replace("%%CSRF%%", json.dumps(csrf)).replace("%%DEFAULT_PATH%%", default_path)
+            html = render_lite_html(nonce, csrf, default_path)
             resp = make_response(html)
             resp.set_cookie("ts_csrf", csrf, secure=False, httponly=False, samesite="Strict")
             resp.headers["Content-Security-Policy"] = (
@@ -384,96 +726,21 @@ def create_app() -> Flask:
                 "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
             )
             return resp
-        debug_meta = '<meta name="debug-ui" content="1">' if debug_ui else ''
-        default_path = os.environ.get("TREESIZE_DEFAULT_PATH", "/")
-        html = """
-<!doctype html>
-<html class=\"dark theme-dark\" lang=\"en\">
-  <head>
-    <meta charset=\"utf-8\">
-    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-    <meta name=\"color-scheme\" content=\"dark light\">
-    <title>TreeSize Web</title>
-    %%DEBUG_META%%
-    <link rel=\"stylesheet\" href=\"/static/app.css\"> 
-    <script src=\"https://kit.fontawesome.com/6e70ed4942.js\" crossorigin=\"anonymous\"></script>
-  </head>
-  <body>
-    <div id=\"errorBanner\"></div>
-    <header class=\"glass\">
-      <div id=\"breadcrumb\"></div>
-      <div class=\"path-row\">
-        <button id=\"goUpBtn\" title=\"Up one folder\">⬆️ Up</button>
-        <div id=\"pathInputWrap\" class=\"input-wrap\">
-          <input id=\"base\" type=\"text\" placeholder=\"/home/debber\" value=\"%%DEFAULT_PATH%%\"/>
-          <div id=\"suggestions\" class=\"suggestions\" style=\"display:none\"></div>
-        </div>
-        <button id=\"scanBtn\">Scan</button>
-        <span id=\"status\" class=\"muted\"></span>
-      </div>
-      <div class=\"controls-row\"> 
-        <div class=\"controls-left\"> 
-          <input id=\"filterByName\" type=\"text\" placeholder=\"Filter by name\"/>
-          <button id=\"selectFilteredBtn\">Select filtered</button>
-          <button id=\"deselectAllBtn\">Deselect</button>
-          <button id=\"deleteSelectedBtn\">Delete selected</button>
-        </div>
-        <div class=\"controls-right\"> 
-          <select id=\"themeSelect\" title=\"Theme\"> 
-            <option value=\"system\">System</option>
-            <option value=\"light\">Light</option>
-            <option value=\"dark\">Dark</option>
-          </select>
-        </div>
-      </div>
-    </header>
-    <main>
-      <table id=\"results\">
-        <thead>
-          <tr>
-            <th></th>
-            <th class=\"sortable\" data-key=\"name\">Name</th>
-            <th>Type</th>
-            <th class=\"sortable\" data-key=\"size\">Size</th>
-            <th class=\"sortable\" data-key=\"allocated\">Allocated</th>
-            <th>Files</th>
-            <th>Folders</th>
-            <th>% of parent</th>
-            <th class=\"sortable\" data-key=\"mtime\">Modified</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
-      <section id=\"debugPanel\" style=\"display:none\"></section>
-    </main>
-    <script src=\"/static/app.js\"></script>
-  </body>
-</html>
-"""
-        html = html.replace("%%DEBUG_META%%", debug_meta).replace("%%DEFAULT_PATH%%", default_path)
+        html = render_main_html(debug_ui, default_path)
         resp = make_response(html)
         resp.set_cookie("ts_csrf", csrf, secure=False, httponly=False, samesite="Strict")
-        if debug_ui:
-            resp.headers["Content-Security-Policy"] = (
-                "default-src 'self'; "
-                "script-src 'self' 'unsafe-inline' https://kit.fontawesome.com; "
-                "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://kit.fontawesome.com https://ka-f.fontawesome.com; "
-                "font-src 'self' https://cdnjs.cloudflare.com https://kit.fontawesome.com https://ka-f.fontawesome.com data:; "
-                "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-            )
-        else:
-            resp.headers["Content-Security-Policy"] = (
-                "default-src 'self'; "
-                "script-src 'self' https://kit.fontawesome.com; "
-                "style-src 'self' https://cdnjs.cloudflare.com https://kit.fontawesome.com https://ka-f.fontawesome.com; "
-                "font-src 'self' https://cdnjs.cloudflare.com https://kit.fontawesome.com https://ka-f.fontawesome.com data:; "
-                "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-            )
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self'; "
+            "font-src 'self' data:; "
+            "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        )
         return resp
 
-    @app.route("/api/scan", methods=["POST"]) 
+    @app.route("/api/scan", methods=["POST"])
     def api_scan() -> Response:
+        """Scan immediate children of basePath and return sorted size metrics."""
         unauth = require_auth(app_logger)
         if unauth is not None:
             return unauth
@@ -485,7 +752,7 @@ def create_app() -> Flask:
             return make_response(jsonify({"error": "Too many requests"}), 429)
         try:
             payload = request.get_json(force=True)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return make_response(jsonify({"error": "Invalid JSON"}), 400)
         base_path = str(payload.get("basePath", ""))
         sort_key = str(payload.get("sort", "size"))
@@ -510,8 +777,9 @@ def create_app() -> Flask:
         ordered = sort_items(enriched, sort_key, sort_order)
         return make_response(jsonify(ordered))
 
-    @app.route("/api/list-dir", methods=["GET"]) 
+    @app.route("/api/list-dir", methods=["GET"])
     def api_list_dir() -> Response:
+        """List directory entries for path autocomplete and validation."""
         unauth = require_auth(app_logger)
         if unauth is not None:
             return unauth
@@ -530,19 +798,68 @@ def create_app() -> Flask:
                         _ = entry.stat(follow_symlinks=False)
                     except Exception:
                         accessible = False
-                    entries.append({
-                        "name": entry.name,
-                        "path": entry.path,
-                        "type": "dir" if is_dir else "file",
-                        "accessible": bool(accessible),
-                    })
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "path": entry.path,
+                            "type": "dir" if is_dir else "file",
+                            "accessible": bool(accessible),
+                        }
+                    )
         except PermissionError:
             return make_response(jsonify({"error": "permission denied"}), 403)
         except FileNotFoundError:
             return make_response(jsonify({"error": "not found"}), 404)
         except NotADirectoryError:
             return make_response(jsonify({"error": "not a directory"}), 400)
+        entries.sort(key=lambda e: (e["type"] != "dir", e["name"].lower()))
         return make_response(jsonify({"entries": entries}))
+
+    @app.route("/api/delete-preview", methods=["POST"])
+    def api_delete_preview() -> Response:
+        """Inspect and list exact files and folders slated for deletion."""
+        unauth = require_auth(app_logger)
+        if unauth is not None:
+            return unauth
+        csrf_err = verify_csrf()
+        if csrf_err is not None:
+            return csrf_err
+        key = f"preview:{get_client_identity()}"
+        if not limiter.allow(key):
+            return make_response(jsonify({"error": "Too many requests"}), 429)
+        try:
+            payload = request.get_json(force=True)
+        except Exception:
+            return make_response(jsonify({"error": "Invalid JSON"}), 400)
+        base_path = str(payload.get("basePath", ""))
+        paths = payload.get("paths", [])
+        if not isinstance(paths, list) or not paths:
+            return make_response(jsonify({"error": "paths must be a non-empty array"}), 400)
+        try:
+            real_base = ensure_valid_base(base_path)
+        except Exception as exc:
+            return make_response(jsonify({"error": str(exc)}), 400)
+
+        seen: Set[str] = set()
+        items: List[Dict[str, Any]] = []
+        max_children_per_target = 300 if len(paths) <= 5 else 100
+        for raw in paths:
+            normalized = normalize_path(str(raw))
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            items.append(inspect_delete_target(real_base, str(raw), max_children=max_children_per_target))
+
+        valid_items = [item for item in items if item["ok"]]
+        totals = {
+            "targetCount": len(items),
+            "validTargetCount": len(valid_items),
+            "totalFiles": sum(item["numFiles"] for item in valid_items),
+            "totalDirs": sum((1 if item["isDir"] else 0) + item["numDirs"] for item in valid_items),
+            "totalSizeBytes": sum(item["sizeBytes"] for item in valid_items),
+            "totalAllocatedBytes": sum(item["allocatedBytes"] for item in valid_items),
+        }
+        return make_response(jsonify({"basePath": real_base, "items": items, "totals": totals}))
 
     def attempt_delete_local(path: str) -> Optional[str]:
         """Attempt deletion without sudo, returning an error string on failure."""
@@ -557,13 +874,9 @@ def create_app() -> Flask:
                 for root, dirs, files in os.walk(path, topdown=False, followlinks=False):
                     for name in files:
                         try:
-                            p = os.path.join(root, name)
-                            if os.path.islink(p):
-                                os.unlink(p)
-                            else:
-                                os.unlink(p)
-                        except Exception as e:
-                            return str(e)
+                            os.unlink(os.path.join(root, name))
+                        except Exception as exc:
+                            return str(exc)
                     for name in dirs:
                         p = os.path.join(root, name)
                         try:
@@ -571,19 +884,20 @@ def create_app() -> Flask:
                                 os.unlink(p)
                             else:
                                 os.rmdir(p)
-                        except Exception as e:
-                            return str(e)
+                        except Exception as exc:
+                            return str(exc)
                 os.rmdir(path)
                 return None
             os.unlink(path)
             return None
-        except PermissionError as e:
-            return str(e)
-        except Exception as e:
-            return str(e)
+        except PermissionError as exc:
+            return str(exc)
+        except Exception as exc:
+            return str(exc)
 
-    @app.route("/api/delete", methods=["POST"]) 
+    @app.route("/api/delete", methods=["POST"])
     def api_delete() -> Response:
+        """Delete validated paths within basePath, falling back to privileged helper."""
         unauth = require_auth(app_logger)
         if unauth is not None:
             return unauth
@@ -595,7 +909,7 @@ def create_app() -> Flask:
             return make_response(jsonify({"error": "Too many requests"}), 429)
         try:
             payload = request.get_json(force=True)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return make_response(jsonify({"error": "Invalid JSON"}), 400)
         base_path = str(payload.get("basePath", ""))
         paths = payload.get("paths", [])
@@ -611,6 +925,9 @@ def create_app() -> Flask:
             if not is_within_base(real_base, target):
                 results.append({"path": raw, "ok": False, "error": "outside base"})
                 continue
+            if target == real_base:
+                results.append({"path": raw, "ok": False, "error": "cannot delete base directory"})
+                continue
             err = attempt_delete_local(target)
             if err is None:
                 app_logger.info("deleted_local path=%s", target)
@@ -618,8 +935,6 @@ def create_app() -> Flask:
                 continue
             helper = "/usr/local/bin/treesize-delete-helper"
             try:
-                import subprocess
-
                 completed = subprocess.run(
                     [
                         "sudo",
@@ -651,8 +966,9 @@ def create_app() -> Flask:
                 results.append({"path": raw, "ok": False, "error": str(exc)})
         return make_response(jsonify({"results": results}))
 
-    @app.route("/api/csrf-debug", methods=["GET"]) 
+    @app.route("/api/csrf-debug", methods=["GET"])
     def api_csrf_debug() -> Response:
+        """Return CSRF and authenticated user diagnostic info when enabled."""
         unauth = require_auth(app_logger)
         if unauth is not None:
             return unauth
@@ -672,12 +988,10 @@ def main() -> None:
     port_str = os.environ.get("TREESIZE_PORT", "5327")
     try:
         port = int(port_str)
-    except Exception:  # noqa: BLE001
+    except Exception:
         port = 5327
     app.run(host=host, port=port)
 
 
 if __name__ == "__main__":
     main()
-
-
